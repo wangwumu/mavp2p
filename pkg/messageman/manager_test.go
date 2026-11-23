@@ -310,6 +310,23 @@ func standbyHeartbeatPayload() []byte {
 	return make([]byte, 9)
 }
 
+// openEpoch 交付「上行加密心跳」根帧（§7.6 步骤 2）：消费该 deviceID 的纪元置位、
+// 清双向水位、开会话门。
+//
+// 置位（明文待命心跳）会把会话门关上，在根帧到达之前 PX4 的任何加密下行都会被丢。
+// 因此凡是「待命之后还要断言下行」的用例都必须先走这一步；旧用例里待命只清配对、
+// 不开/关门，所以没有这一步。
+//
+// 根帧按正常路由转发给目标 PX4（候选），这里一并消费掉，免得干扰后续对 PX4 队列的断言。
+func openEpoch(t *testing.T, m *messageman.Manager, qgc, px4 *peer, did uint32, counter uint64) {
+	t.Helper()
+	inc, com, sys, comp := didBytes(did)
+	feed(m, qgc.ch, makeFrame(inc, com, sys, comp, 0, encryptedHeartbeatPayload(counter)))
+	ef := expectFrame(t, px4, 1*time.Second)
+	require.Equal(t, uint32(0), ef.Frame.GetMessage().GetID(), "根帧必须是上行加密心跳")
+	require.Equal(t, counter, frameCounter(t, ef), "根帧必须按正常路由转发给目标 PX4")
+}
+
 // encryptedHeartbeatPayload 构造 **QGC** 加密 HEARTBEAT（msgID=0）的 payload：
 // counter(8B 明文) + 密文（4B deviceID + 9B 原始 HEARTBEAT payload）+ tag(16B) = 37B。
 // 37B 落在 [28, T=50) ⇒ 只在 GCS 端点合法；原样投到载具端点会被入口当作畸形待命丢弃。
@@ -319,10 +336,10 @@ func encryptedHeartbeatPayload(counter uint64) []byte {
 	return p
 }
 
-// px4EncryptedHeartbeatPayload 构造 **PX4** 加密 HEARTBEAT 的 payload：92B ≥ T=50。
+// px4EncryptedHeartbeatPayload 构造 **PX4** 加密 HEARTBEAT 的 payload：121B ≥ T=50。
 // 载具端点的 msgID=0 只有 ≥T 才会进入加密下行（03 §4.4），用 QGC 的 37B 夹具会被丢。
 func px4EncryptedHeartbeatPayload(counter uint64) []byte {
-	p := make([]byte, 92)
+	p := make([]byte, 121)
 	binary.BigEndian.PutUint64(p[:8], counter)
 	return p
 }
@@ -564,20 +581,13 @@ func TestUnregisteredQGCUplinkIgnored(t *testing.T) {
 	require.Equal(t, uint64(3), frameCounter(t, ef))
 }
 
-// TestStandbyClearRequiresEncryptedSession 覆盖 §3.2.2 步骤 10 的前提条件。
+// TestStandbyArmingKeepsPairAndRootHeartbeatOpensGate 覆盖 §7.6 的置位语义：
+// 开机待命也置位（不要求「记得上次会话」），但置位**不删配对**、**不清水位**；
+// 会话门由置位关闭，由 QGC 的根帧（上行加密心跳）打开并消费置位。
 //
-// 明文待命心跳在「开机后」与「任务结束后」两个阶段都会周期出现，链路形态完全相同
-// （msgID=0 + 9B payload + PX4 段 deviceID），帧内无任何可区分之处；而清除 QGC↔PX4
-// 配对缓存只应在后者发生。唯一可用的判据是该 deviceID 的**下行 lastNonce 存在**
-// （⇒ 该 PX4 已切入过加密阶段；水位缺失的唯一窗口是握手瞬间，见 manager.go 该函数注释）。
-// 若无条件清除，开机待命期间每个心跳周期清一次（PX4 待命心跳 1Hz），QGC 登记/保活
-// 心跳（80005）刚重建的配对无法存活到 PX4 切入加密下行。
-//
-// 三格：① 开机待命期间待命心跳不得清除配对；② 任务结束回退（下行水位存在）必须清除；
-// ③ 清除会一并清空**下行**水位，故只发生一次——后续待命心跳不再触发。格 3 因此同时是
-// `delete(m.lastNonce, nkDown)` 的守护者：该行若被移除，格 3 的待命心跳会重新满足前提、
-// 清掉自己刚建的配对，末端下行断言随即超时（已用变异体实测）。
-func TestStandbyClearRequiresEncryptedSession(t *testing.T) {
+// 旧实现的顾虑是「开机待命每心跳清一次，80005 新登记的配对无法存活」；现在置位只把
+// 配对的 PX4 通道置空、配对本身保留，且置位是幂等的（只续期），该顾虑不再成立。
+func TestStandbyArmingKeepsPairAndRootHeartbeatOpensGate(t *testing.T) {
 	node, m, vehiclePort, gcsPort, stop := newServer(t)
 	defer stop()
 
@@ -586,51 +596,36 @@ func TestStandbyClearRequiresEncryptedSession(t *testing.T) {
 
 	pInc, pCom, pSys, pComp := didBytes(px4DeviceID)
 
-	// ---- 格 1「开机待命」：PX4 上电持续发明文待命心跳，其间 QGC 登记 → 配对必须存活 ----
+	// ---- 1. PX4 上电持续发明文待命心跳（QGC 尚未上线）⇒ 置位 ----
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, standbyHeartbeatPayload()))
-	// PX4 上电在先、QGC 后启动：此刻 qgcOnline 为空，扇出无人（qgcOnline 由 80005 填充）
+	// ---- 2. QGC 登记 → 配对建立 ----
 	feed(m, qgc.ch, makeFrame(0, 0, 0x27, 0x10, 80005, registrationPayload(px4DeviceID)))
-	// 登记后的下一个心跳周期——该 deviceID 尚无下行水位，不得清除刚建立的配对。
-	// 上一帧没有落点，不消耗发布窗口 ⇒ 这一帧必然发布并扇出到 QGC，先消费掉。
+	// ---- 3. 下一个待命周期 ⇒ 续期 + 扇出（配对必须存活到这一帧） ----
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, standbyHeartbeatPayload()))
 	hb := expectFrame(t, qgc, 1*time.Second)
 	require.Equal(t, uint32(0), hb.Frame.GetMessage().GetID(), "先到的是待命心跳扇出")
-	// 配对存活的判据只能是「加密下行送达」：上行路由走 px4Map/候选、不经配对（§3.2.2 步骤 3）
+
+	// ---- 4. QGC 根帧（上行加密心跳）⇒ 消费置位、清双向水位、开会话门、转发给 PX4 ----
+	feed(m, qgc.ch, makeFrame(pInc, pCom, pSys, pComp, 0, encryptedHeartbeatPayload(1)))
+	ef := expectFrame(t, px4, 1*time.Second)
+	require.Equal(t, uint32(0), ef.Frame.GetMessage().GetID())
+	require.Equal(t, uint64(1), frameCounter(t, ef))
+
+	// ---- 5. PX4 加密下行 ⇒ 验签建立映射后送达 QGC（配对没有被置位破坏） ----
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(2)))
-	ef := expectFrame(t, qgc, 1*time.Second)
+	ef = expectFrame(t, qgc, 1*time.Second)
 	require.Equal(t, uint32(33), ef.Frame.GetMessage().GetID())
 	require.Equal(t, uint64(2), frameCounter(t, ef))
-
-	// ---- 格 2「清除只发生一次」：水位随配对被一并清空 → 后续待命心跳不再触发清除 ----
-	// 任务结束清配对/映射/水位/开门的完整状态变更**无法**从外部行为观测：任务结束同时
-	// 关会话门，而开门的第一条 QGC 上行必然重建配对 ⇒「配对是否被删」在外部永远看不到。
-	// 那部分由内部用例 TestStandbyTaskEndClearsPairsAndWatermarks 直接断言；
-	// 这里只从外部钉住「清水位那行若被删，第二次心跳会清掉刚重建的配对」。
-	feed(m, qgc.ch, makeFrame(0, 0, 0x27, 0x10, 80005, registrationPayload(px4DeviceID)))
-	// 第一条：格 1 留下的下行水位（counter=2）⇒ 走任务结束，清配对 + 清水位，并扇出。
-	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, standbyHeartbeatPayload()))
-	expectFrame(t, qgc, 1*time.Second) // 消费任务结束扇出
-	// 重建配对；同一设备的发布间隔 <2s ⇒ 第二条心跳不发布、不扇出。
-	feed(m, qgc.ch, makeFrame(0, 0, 0x27, 0x10, 80005, registrationPayload(px4DeviceID)))
-	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, standbyHeartbeatPayload()))
-	// 若任务结束里删 waterline 的那行被移除，水位仍在 ⇒ 第二条心跳会再次清掉刚重建的
-	// 配对，末端下行不送达（已用变异体实测）。
-	feed(m, qgc.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedNonHeartbeatPayload(4)))
-	_ = expectFrame(t, px4, 1*time.Second)
-	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(6)))
-	ef = expectFrame(t, qgc, 1*time.Second) // 配对仍存活 → 仍送达
-	require.Equal(t, uint32(33), ef.Frame.GetMessage().GetID())
-	require.Equal(t, uint64(6), frameCounter(t, ef))
 }
 
-// TestStandbyClearResetsUplinkWatermark 守 processStandbyHeartbeat 中无条件的
-// `delete(m.lastNonce, nkUp)`：任务结束回待命时，**上行**水位必须与配对一并清除。
+// TestEpochRootHeartbeatResetsUplinkWatermark 守 §7.6 步骤 2：新纪元的根帧是
+// **上行加密心跳**，它消费置位、清双向水位，然后才写本帧 counter。
 //
 // 判定力来自「新任务取一个低于旧任务水位的起点」：QGC 每次建链取随机 62 位奇数起点
-// （§2.5），约 50% 概率低于上一任务的末值。水位若残留，该上行会被边缘判重**静默丢弃**
+// （§2.5），约 50% 概率低于上一任务的末值。水位若残留，该根心跳会被边缘判重**静默丢弃**
 // （日志有 dropped replayed frame，但链路层表现为「建链成功却控制不了飞机」）。
 // 本用例中旧水位 1001、新起点 3，二者不会随机碰撞。
-func TestStandbyClearResetsUplinkWatermark(t *testing.T) {
+func TestEpochRootHeartbeatResetsUplinkWatermark(t *testing.T) {
 	node, m, vehiclePort, gcsPort, stop := newServer(t)
 	defer stop()
 
@@ -653,7 +648,7 @@ func TestStandbyClearResetsUplinkWatermark(t *testing.T) {
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(1000)))
 	expectFrame(t, qgc, 1*time.Second) // 送达配对 QGC，消费
 
-	// ---- 任务结束回待命：清配对 + 清两个方向的水位 ----
+	// ---- 任务结束回待命：置位（不清水位），并扇出 ----
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, standbyHeartbeatPayload()))
 	expectFrame(t, qgc, 1*time.Second) // 消费扇出
 
@@ -662,10 +657,16 @@ func TestStandbyClearResetsUplinkWatermark(t *testing.T) {
 	// 候选路径可能被节流；上行目标集由候选提供，不依赖这帧扇出。
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, standbyHeartbeatPayload()))
 
-	// 上行必须被转发：水位若残留（1001 > 3）则在此超时
-	feed(m, qgc.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(3)))
+	// 根帧＝上行加密心跳：必须被转发。水位若残留（1001 > 3）这里就超时。
+	feed(m, qgc.ch, makeFrame(pInc, pCom, pSys, pComp, 0, encryptedHeartbeatPayload(3)))
 	ef := expectFrame(t, px4, 1*time.Second)
+	require.Equal(t, uint32(0), ef.Frame.GetMessage().GetID())
 	require.Equal(t, uint64(3), frameCounter(t, ef))
+
+	// 根帧之后的普通上行按正常水位判定：3 < 5 ⇒ 放行。
+	feed(m, qgc.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(5)))
+	ef = expectFrame(t, px4, 1*time.Second)
+	require.Equal(t, uint64(5), frameCounter(t, ef))
 }
 
 // TestStandbyClearScopedToThatPX4 守 processStandbyHeartbeat 中的
@@ -840,6 +841,10 @@ func TestNonHeartbeatEncryptedUplinkNotBlocked(t *testing.T) {
 	standby, ok := ef.Frame.GetMessage().(*message.MessageRaw)
 	require.True(t, ok)
 	require.Len(t, standby.Payload, 9, "期望明文待命心跳（9B，无 counter）")
+
+	// 待命置位关上了会话门：先由 QGC 的根帧（上行加密心跳）开门并消费置位，
+	// 否则下面的 PX4 加密下行会被门丢弃。
+	openEpoch(t, m, qgc, px4, px4DeviceID, 1)
 
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, px4EncryptedHeartbeatPayload(2)))
 	// P5 起建链期下行是异步验签：先消费 QGC 侧的扇出（它证明该帧已被接受、
@@ -1127,8 +1132,12 @@ func TestMultipleVehicleEndpointsRouteByDeviceID(t *testing.T) {
 	_ = expectFrame(t, qgc, 1*time.Second)
 	_ = expectFrame(t, qgc, 1*time.Second)
 
+	// 两台机的待命各置位一次、各关一次会话门 ⇒ 各需要一帧 QGC 根帧开门。
+	openEpoch(t, m, qgc, px4A, px4DeviceID, 1)
+	openEpoch(t, m, qgc, px4B, didB, 3)
+
 	// 上行发往 A ⇒ 只投给 A（按 deviceID 选目标，而不是「随便哪个载具端点」）
-	feed(m, qgc.ch, makeFrame(aInc, aCom, aSys, aComp, 33, encryptedPayload(1)))
+	feed(m, qgc.ch, makeFrame(aInc, aCom, aSys, aComp, 33, encryptedPayload(5)))
 	ef := expectFrame(t, px4A, 1*time.Second)
 	require.Equal(t, uint32(33), ef.Frame.GetMessage().GetID())
 	expectNoFrame(t, px4B, 300*time.Millisecond)

@@ -67,6 +67,19 @@ func channelSourceIP(ch *gomavlib.Channel) string {
 	return sourceIPFromAddr(ch.RemoteAddr())
 }
 
+// sameStandbySource 判断明文待命心跳是否来自「最近可信下行」那台 PX4。
+//
+// 2026-11-23（§7.6.1 第 3 条）：优先按**源 IP** 比较——UDP 服务端按远端地址建连接，
+// 空闲断链后重建的通道对象会变（NAT 源端口变化时尤其如此），拿 channel 指针相等
+// 当身份证据会把真重启的待命心跳误判成伪造。任一侧 IP 未知（非网络链路 / 零值测试通道）
+// 时退回通道身份，与旧行为一致。
+func sameStandbySource(mark trustedMark, srcCh *gomavlib.Channel, srcIP string) bool {
+	if mark.sourceIP != "" && srcIP != "" {
+		return mark.sourceIP == srcIP
+	}
+	return mark.channel == srcCh
+}
+
 // candidateCountLocked 返回候选表总条数（调用方须持有 m.mu）。
 func (m *Manager) candidateCountLocked() int {
 	n := 0

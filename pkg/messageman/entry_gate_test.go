@@ -50,6 +50,9 @@ func TestEntryGateCounterZeroDropped(t *testing.T) {
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, standbyHeartbeatPayload()))
 	require.Len(t, sink.got(), 1, "待命心跳是下游基线")
 
+	// 待命置位关上了会话门：先由 QGC 的根帧（上行加密心跳）开门。
+	openEpoch(t, m, qgc, px4, px4DeviceID, 1)
+
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedNonHeartbeatPayload(0)))
 	require.Len(t, sink.got(), 1, "counter=0 必须在入口丢弃")
 
@@ -139,6 +142,9 @@ func TestEntryGateRelabeledMsgIDDoesNotEstablishHandshake(t *testing.T) {
 	expectFrame(t, qgc, 1*time.Second) // 消费待命扇出
 	require.Equal(t, []uint32{0}, sink.got(), "待命心跳是下游基线（待命路径也喂 Sink）")
 
+	// 待命置位关上了会话门：先由 QGC 的根帧（上行加密心跳）开门。
+	openEpoch(t, m, qgc, px4, px4DeviceID, 1)
+
 	// 改标 msgID=33 的 37B 帧：进入加密下行并建映射（异步验签）。
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedHeartbeatPayload(2)))
 	// ‼️ 必须等 sink **增到 2**，不能只等「非空」：待命帧已占掉第 1 格，等到非空
@@ -158,7 +164,7 @@ func TestEntryGateRelabeledMsgIDDoesNotEstablishHandshake(t *testing.T) {
 // TestEntryGateHeartbeatCounterZeroDropped 钉 §8.6 第 44 条：counter=0 的**加密心跳**
 // （msgID=0 ∧ payload≥T）同样在入口丢弃：不调 oracle、不置 handshaked、不喂 Sink。
 //
-// 判定力来自「同形状、仅 counter 不同」的阴性对照：counter=0 的 92B 心跳不得进 Sink，
+// 判定力来自「同形状、仅 counter 不同」的阴性对照：counter=0 的 121B 心跳不得进 Sink，
 // counter=2 的同一帧必须进。若 counter=0 只在「非心跳」分支被拦，前者会走验签、建映射、
 // 置 handshaked 并喂 Sink，第一格必红。
 //
@@ -181,6 +187,9 @@ func TestEntryGateHeartbeatCounterZeroDropped(t *testing.T) {
 	expectFrame(t, qgc, 1*time.Second) // 消费待命扇出
 	require.Equal(t, []uint32{0}, sink.got(), "待命心跳是下游基线")
 
+	// 待命置位关上了会话门：先由 QGC 的根帧（上行加密心跳）开门。
+	openEpoch(t, m, qgc, px4, px4DeviceID, 1)
+
 	// counter=0 的加密心跳：入口即丢。
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, px4EncryptedHeartbeatPayload(0)))
 	// ‼️ 不能只在 feed 之后同步断言一次：若该帧被错误地放进异步验签，结果要过一会儿
@@ -189,7 +198,7 @@ func TestEntryGateHeartbeatCounterZeroDropped(t *testing.T) {
 		300*time.Millisecond, 10*time.Millisecond,
 		"counter=0 的加密心跳不得喂 Sink（含异步验签路径）")
 
-	// 阴性对照：同形状、仅 counter=2 ⇒ 必须被接受。缺了它，本用例可以靠「任何 92B
+	// 阴性对照：同形状、仅 counter=2 ⇒ 必须被接受。缺了它，本用例可以靠「任何 121B
 	// 心跳都被丢」蒙混过关。它同时证明这条路径确实会喂 Sink（第一格才有意义）。
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, px4EncryptedHeartbeatPayload(2)))
 	require.Eventually(t, func() bool { return len(sink.got()) == 2 },

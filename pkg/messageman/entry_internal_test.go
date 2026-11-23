@@ -9,8 +9,8 @@ import (
 // TestClassifyIngressShapeGate 钉住 03 §4.4 的入口形状表。
 //
 // 这里只测纯判据：方向已由入口端点决定，判据不再读 counter 奇偶、不读 qgcOnline。
-// 表里的 9/28/37/49/50/92 都是协议实测量：明文待命 9B、加密块最小 28B、QGC 加密心跳
-// 37B、PX4 加密心跳 92B；T=50 落在 QGC 与 PX4 心跳之间。
+// 表里的 9/28/37/49/50/121 都是协议实测量：明文待命 9B、加密块最小 28B、QGC 加密心跳
+// 37B、PX4 加密心跳 121B；T=50 落在 QGC 与 PX4 心跳之间。
 func TestClassifyIngressShapeGate(t *testing.T) {
 	const aircraftID uint32 = 10001048
 
@@ -42,7 +42,7 @@ func TestClassifyIngressShapeGate(t *testing.T) {
 			want: ingressDrop, reason: dropMalformedStandby},
 		{name: "载具 50B 达到阈值", dir: dirDownlink, msgID: 0, plen: 50, did: aircraftID,
 			want: ingressEncrypted},
-		{name: "载具 92B 加密心跳", dir: dirDownlink, msgID: 0, plen: 92, did: aircraftID,
+		{name: "载具 121B 加密心跳", dir: dirDownlink, msgID: 0, plen: 121, did: aircraftID,
 			want: ingressEncrypted},
 
 		{name: "GCS 27B msgID=0", dir: dirUplink, msgID: 0, plen: 27, did: aircraftID,
@@ -81,14 +81,14 @@ func TestClassifyIngressShapeGate(t *testing.T) {
 }
 
 // TestHeartbeatThresholdSatisfiesProtocolLengths 把 §4.2 的安全前提写进用例：
-// QGC 心跳 < T ≤ PX4 心跳（当前 37 < 50 ≤ 92）。
+// QGC 心跳 < T ≤ PX4 心跳（当前 37 < 50 ≤ 121）。
 //
 // T 是部署验收项，运行期无法检测前提是否仍成立；这条用例至少保证「改 T 的人会被
 // 现有协议长度拦住」。真实抓包核对仍须在发布前做（§4.2）。
 func TestHeartbeatThresholdSatisfiesProtocolLengths(t *testing.T) {
 	const (
 		qgcHeartbeatLen = 37
-		px4HeartbeatLen = 92
+		px4HeartbeatLen = 121
 	)
 	require.Greater(t, heartbeatLenThreshold, qgcHeartbeatLen,
 		"T 必须大于 QGC 加密心跳，否则跨方向原样重放会落进加密下行")

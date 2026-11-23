@@ -122,6 +122,9 @@ func TestSinkSkipsDroppedFrames(t *testing.T) {
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, standbyHeartbeatPayload()))
 	expectFrame(t, qgc, 1*time.Second) // 待命心跳扇出，消费
 
+	// 待命置位关上了会话门：先由 QGC 的根帧（上行加密心跳）开门。
+	openEpoch(t, m, qgc, px4, px4DeviceID, 1)
+
 	// 建立下行水位
 	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(10)))
 	expectFrame(t, qgc, 1*time.Second)

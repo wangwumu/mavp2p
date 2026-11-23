@@ -34,6 +34,7 @@ func newBareManager() *Manager {
 		lastTrustedDownlink: map[uint32]trustedMark{},
 		sessionGate:         map[uint32]gateState{},
 		lastStandbyPublish:  map[uint32]time.Time{},
+		epochPending:        map[uint32]epochPendingState{},
 		lastCandidateAdmit:  map[uint32]time.Time{},
 		emptyDownlinkLogged: map[uint32]time.Time{},
 		regDiag:             map[*gomavlib.Channel]regDiagEntry{},

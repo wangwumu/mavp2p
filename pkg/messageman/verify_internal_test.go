@@ -335,7 +335,7 @@ func TestD13RequiresHandshake(t *testing.T) {
 	require.False(t, m.px4Map[did].handshaked, "遥测帧不得置 handshaked")
 	require.Same(t, ch, m.px4Map[did].channel, "同通道不算晋升")
 
-	m.processEncrypted(ch, did, verifyFrame(did, 0, 4, 92), dirDownlink)
+	m.processEncrypted(ch, did, verifyFrame(did, 0, 4, 121), dirDownlink)
 	waitVerifyIdle(t, m)
 	require.Equal(t, int64(2), o.requests.Load())
 	require.True(t, m.px4Map[did].handshaked, "验签通过的加密心跳必须置 handshaked")
@@ -611,7 +611,7 @@ func TestPromotionMakesSameChannelSkipVerify(t *testing.T) {
 	ch1 := &gomavlib.Channel{}
 	// 首帧必须是**加密心跳**（msgID=0、payload ≥ T）：D13 的第三个条件是 handshaked，
 	// 而 handshaked 只在「验签通过的加密心跳」上置位（verify.go 第 9 步）。
-	m.processEncrypted(ch1, did, verifyFrame(did, 0, 2, 92), dirDownlink)
+	m.processEncrypted(ch1, did, verifyFrame(did, 0, 2, 121), dirDownlink)
 	waitVerifyIdle(t, m)
 	require.Equal(t, int64(1), requests.Load(), "首帧必须验签")
 

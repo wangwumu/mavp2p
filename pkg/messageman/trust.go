@@ -9,7 +9,7 @@ import (
 // trustedMark 是「最近一次被接受为可信的下行」的证据（03 §4.3.3）。
 //
 // 刷新源只有两类：①验签通过的下行；②handshaked==true 且来自当前权威通道的免验签下行。
-// 它不参与路由决策，只用于待命闸的近期会话证据、同通道任务结束判定、候选保护。
+// 它不参与路由决策，只用于待命闸的近期会话证据、同源任务结束判定、候选保护。
 // 按 StateIdleTimeout 回收，**不随 MapTTL 消失**。
 type trustedMark struct {
 	at       time.Time

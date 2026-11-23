@@ -293,6 +293,8 @@ func TestInitializeRejectsNegativeDurations(t *testing.T) {
 		"负 MapTTL 被接受 ⇒ 每轮 prune 删光映射表，现象是「帧收得到但路由不到」")
 	require.Error(t, (&Manager{Config: Config{StateIdleTimeout: -time.Second}}).Initialize(),
 		"负 StateIdleTimeout 被接受 ⇒ 每 10s 清空配对/水位表")
+	require.Error(t, (&Manager{Config: Config{EpochPendingTTL: -time.Second}}).Initialize(),
+		"负 EpochPendingTTL 被接受 ⇒ 置位恒被当成已过期，§7.6 静默退化成不修")
 
 	// 阴性对照：零值 = 使用默认值，必须能正常初始化（否则上面两格可以靠「Initialize
 	// 永远报错」假绿）。
@@ -395,15 +397,14 @@ func TestStandbyHeartbeatDoesNotRefreshLastTraffic(t *testing.T) {
 	m.processStandbyHeartbeat(px4Ch, did, standbyFrame(did))
 
 	pe, ok := m.pairs[pk]
-	require.True(t, ok, "候选路径不得清配对")
+	require.True(t, ok, "置位不得删配对")
 	require.Equal(t, traffic, pe.lastTraffic, "待命心跳刷新了 lastTraffic ⇒ 不活跃的配对靠心跳永不过期")
-	// 阳性对照：同一帧确实被处理了（候选登记 + 发布），否则上面的断言可以靠「什么都没做」假绿。
+	require.Nil(t, pe.px4Ch, "置位必须把配对的 PX4 通道置空")
+	// 阳性对照：同一帧确实被处理了（置位 + 候选登记 + 发布），否则上面的断言可以靠「什么都没做」假绿。
 	require.Contains(t, m.standbyCandidates, did)
+	require.Contains(t, m.epochPending, did)
 	require.Equal(t, 1, sink.n)
-	m.mu.Lock()
-	px4 := m.px4Map[did]
-	m.mu.Unlock()
-	require.Equal(t, staleSeen, px4.lastSeen, "候选路径不得续 px4Map.lastSeen")
+	require.NotContains(t, m.px4Map, did, "置位删映射（不续 lastSeen 的更硬版本）")
 }
 
 // TestIdlePurgedPairIsRebuiltOnlyByRegistration 钉住 10 分钟回收的**可用性代价**：

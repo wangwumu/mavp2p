@@ -34,10 +34,16 @@ const (
 	// **算**流量（发送端仍活跃，只是没被转发，见 pairEntry.lastTraffic）；80005 周期登记不算。
 	DefaultStateIdleTimeout = 10 * time.Minute
 	// 待命心跳防伪造闸的时间窗：该 deviceID 最近一次**加密下行**在此窗口内，则来自
-	// 其它通道的明文待命心跳被丢弃（明文心跳无认证，见 processStandbyHeartbeat）。
-	// 窗口越短，PX4 中途重启换端口后的恢复越快，但旧水位的存活时间也越短；
+	// 其它来源（源 IP 不同；IP 未知按通道身份）的明文待命心跳被丢弃（明文心跳无认证，
+	// 见 processStandbyHeartbeat）。窗口越短，PX4 中途重启换源 IP 后的恢复越快，但旧水位
+	// 的存活时间也越短；
 	// 5 分钟与 StateIdleTimeout 同量级，远大于任何一次正常任务间隔。
 	DefaultStandbyGuard = 5 * time.Minute
+
+	// 纪元置位（epochPending）的有效窗：该机每来一条明文待命心跳即续期；
+	// 到期即撤销，水位保持原样（§7.6 步骤 3）。30 s 足以覆盖「QGC 收到待命 →
+	// 发出根帧」的最坏延迟，又能在没人接手时尽快撤销置位。
+	DefaultEpochPendingTTL = 30 * time.Second
 
 	// 加密 payload block 最小长度 = counter(8) + deviceID(4) + tag(16)（§2.3）。
 	// msgID=0 且 payload 长度 < 该值是明文待命心跳，否则是加密帧。
@@ -82,9 +88,17 @@ type Config struct {
 	// 长期状态表空闲回收阈值（默认 DefaultStateIdleTimeout）。
 	StateIdleTimeout time.Duration
 	// 待命心跳防伪造闸的时间窗（默认 DefaultStandbyGuard）。
-	// 近期有加密下行的 deviceID，来自其它通道的明文待命心跳会被整帧丢弃 —— 明文心跳
+	// 近期有加密下行的 deviceID，来自其它来源（源 IP 不同；IP 未知按通道身份）的明文
+	// 待命心跳会被整帧丢弃 —— 明文心跳
 	// 无认证，否则一帧即可改写映射、清配对/水位并复位 handshaked。
 	StandbyGuard time.Duration
+	// 纪元置位（epochPending）的有效窗（默认 DefaultEpochPendingTTL，0=默认）。
+	// 置位期间每收到一条该机的明文待命心跳即续期；到期撤销、水位不动。
+	EpochPendingTTL time.Duration
+	// true ⇒ 置位期间该 deviceID 的候选**照常**受 MAP_TTL 清除；默认 **false**＝保留候选。
+	// 取「释放」而不是「保留」做字段名，是为了让零值 Config 等于默认行为（保留）：
+	// 根帧要靠候选做上行目标，候选一旦被 TTL 清掉就没有落点，置位形同虚设。
+	EpochPendingReleaseCandidates bool
 	// 每设备候选发布聚合窗口（默认 DefaultStandbyFanoutInterval）。
 	StandbyFanoutInterval time.Duration
 	// 每设备候选上限（默认 DefaultMaxCandidatesPerDevice）。
@@ -288,6 +302,10 @@ type Manager struct {
 	lastTrustedDownlink map[uint32]trustedMark
 	sessionGate         map[uint32]gateState
 	lastStandbyPublish  map[uint32]time.Time
+	// 纪元置位（epochPending，协议 §7.6）：收到该机的明文待命心跳即置位，
+	// 该 deviceID 的第一帧**上行加密心跳**到达时消费（清双向水位后正常路由）；
+	// 见到该机加密下行或 TTL 到期即撤销，水位不动。这是网关唯一的纪元状态。
+	epochPending map[uint32]epochPendingState
 	// 候选准入：每设备最近一次新增来源 IP 的时刻 + 全局令牌桶。
 	lastCandidateAdmit map[uint32]time.Time
 	admitBucket        tokenBucket
@@ -316,6 +334,15 @@ type Manager struct {
 	// （不同调用点，例如先打「明文心跳打错口」再打「80005 打错口」）时，新原因的首次出现
 	// 仍会打印一次——否则先到的那条会把这个窗口里所有别的告警一起吞掉。
 	dropDiag map[*gomavlib.Channel]dropDiagEntry
+}
+
+// epochPendingState 是「该机此刻没有纪元」的网关侧证据（协议 §7.6 步骤 1）。
+//
+// armedAt 只用于日志；有效期判据是 lastStandbySeen —— 明文待命心跳在待命期持续
+// 到达（1 Hz 量级），每条都续期，因此置位不会在 QGC 还在往这台机发根帧的路上超时。
+type epochPendingState struct {
+	armedAt         time.Time
+	lastStandbySeen time.Time
 }
 
 // dropDiagEntry 是 logDropThrottled 的节流状态：上次打印时刻 + 原因。
@@ -397,6 +424,33 @@ func (m *Manager) standbyGuard() time.Duration {
 		return m.StandbyGuard
 	}
 	return DefaultStandbyGuard
+}
+
+// epochPendingTTL 返回纪元置位的有效窗（0=默认）。
+func (m *Manager) epochPendingTTL() time.Duration {
+	if m.EpochPendingTTL != 0 {
+		return m.EpochPendingTTL
+	}
+	return DefaultEpochPendingTTL
+}
+
+// epochPendingActiveLocked 判断该 deviceID 的纪元置位是否仍有效（调用方须持有 m.mu）。
+// 过期即就地撤销：过期与「从未置位」对调用方是同一件事，没有第三种状态。
+func (m *Manager) epochPendingActiveLocked(did uint32, now time.Time) bool {
+	st, ok := m.epochPending[did]
+	if !ok {
+		return false
+	}
+	if now.Sub(st.lastStandbySeen) >= m.epochPendingTTL() {
+		delete(m.epochPending, did)
+		return false
+	}
+	return true
+}
+
+// epochPendingHoldsCandidates 返回置位期间是否保留候选（默认 true）。
+func (m *Manager) epochPendingHoldsCandidates() bool {
+	return !m.EpochPendingReleaseCandidates
 }
 
 func (m *Manager) standbyFanoutInterval() time.Duration {
@@ -512,6 +566,11 @@ func (m *Manager) validate() error {
 	if m.StandbyGuard < 0 {
 		return fmt.Errorf("messageman: StandbyGuard must not be negative (got %s)", m.StandbyGuard)
 	}
+	// 负的置位窗会让 epochPendingActiveLocked 恒为「已过期」⇒ 置位永不生效、
+	// 根帧拿不到判重放豁免，§7.6 静默退化成「什么都不修」。
+	if m.EpochPendingTTL < 0 {
+		return fmt.Errorf("messageman: EpochPendingTTL must not be negative (got %s)", m.EpochPendingTTL)
+	}
 	if m.StandbyFanoutInterval < 0 {
 		return fmt.Errorf("messageman: StandbyFanoutInterval must not be negative (got %s)", m.StandbyFanoutInterval)
 	}
@@ -604,6 +663,7 @@ func (m *Manager) Initialize() error {
 	m.lastTrustedDownlink = make(map[uint32]trustedMark)
 	m.sessionGate = make(map[uint32]gateState)
 	m.lastStandbyPublish = make(map[uint32]time.Time)
+	m.epochPending = make(map[uint32]epochPendingState)
 	m.lastCandidateAdmit = make(map[uint32]time.Time)
 	m.emptyDownlinkLogged = make(map[uint32]time.Time)
 	m.regDiag = make(map[*gomavlib.Channel]regDiagEntry)
@@ -659,7 +719,7 @@ func (m *Manager) prune() {
 	idle := m.stateIdleTimeout()
 
 	// 本轮卫生回收的计数（只为打一行汇总，避免逐条刷屏；配对回收另有逐条日志）。
-	var nNonces, nRegDiag, nHb, nFanout, nDrop, nVerify, nCand, nTrust, nGate, nPublish, nAdmit int
+	var nNonces, nRegDiag, nHb, nFanout, nDrop, nVerify, nCand, nTrust, nGate, nPublish, nAdmit, nEpoch int
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -781,8 +841,22 @@ func (m *Manager) prune() {
 			nDrop++
 		}
 	}
+	// 纪元置位：有效窗由 lastStandbySeen 决定（待命心跳逐条续期）；过期即撤销，水位不动。
+	for did, st := range m.epochPending {
+		if now.Sub(st.lastStandbySeen) >= m.epochPendingTTL() {
+			log.Printf("epoch pending expired: deviceID=%d armed=%s",
+				did, now.Sub(st.armedAt).Round(time.Second))
+			delete(m.epochPending, did)
+			nEpoch++
+		}
+	}
 	// 候选：按 MapTTL 过期（03 §4.3.2）。主清理路径是通道关闭；这里兜底漏掉的关闭事件。
+	// ‼️ 置位期间保留该 deviceID 的候选（`epoch_pending_hold_candidates`）：`px4Map` 已被
+	// 删掉，根帧的上行目标**完全**依赖候选；候选一没，根帧就被「无目标」早退丢掉。
 	for did, cs := range m.standbyCandidates {
+		if m.epochPendingHoldsCandidates() && m.epochPendingActiveLocked(did, now) {
+			continue
+		}
 		kept := cs[:0]
 		for _, c := range cs {
 			if now.Sub(c.lastSeen) < ttl {
@@ -827,10 +901,10 @@ func (m *Manager) prune() {
 			nAdmit++
 		}
 	}
-	if nNonces+nRegDiag+nHb+nFanout+nDrop+nVerify+nCand+nTrust+nGate+nPublish+nAdmit > 0 {
+	if nNonces+nRegDiag+nHb+nFanout+nDrop+nVerify+nCand+nTrust+nGate+nPublish+nAdmit+nEpoch > 0 {
 		log.Printf("state purge: nonces=%d regDiag=%d hbDiag=%d fanoutDiag=%d dropDiag=%d "+
-			"verifyDiag=%d candidates=%d trust=%d gate=%d standbyPublish=%d candidateAdmit=%d",
-			nNonces, nRegDiag, nHb, nFanout, nDrop, nVerify, nCand, nTrust, nGate, nPublish, nAdmit)
+			"verifyDiag=%d candidates=%d trust=%d gate=%d standbyPublish=%d candidateAdmit=%d epochPending=%d",
+			nNonces, nRegDiag, nHb, nFanout, nDrop, nVerify, nCand, nTrust, nGate, nPublish, nAdmit, nEpoch)
 	}
 }
 
@@ -1079,51 +1153,73 @@ func (m *Manager) processRegistration(srcCh *gomavlib.Channel, did uint32, msg m
 	// 80005 不转发给 PX4（§2.2/§3.2：仅 mavp2p 消费）
 }
 
-// processStandbyHeartbeat 处理载具端点的 9B 明文待命心跳（03 §4.5）。
+// processStandbyHeartbeat 处理载具端点的 9B 明文待命心跳（03 §4.5；协议 §7.6）。
 //
-// 动机：明文待命心跳没有签名、没有 counter、mavp2p 也不解密，任何能访问载具端点的
-// 来源都能凭一个合法飞机号段 deviceID 伪造一帧。若照单全收，**一帧**就能改写映射、
-// 清配对/水位、把伪造帧扇出给 QGC 并送进 Sink。定稿把它的权限压到「只有同最近可信
-// 通道、且当前会话仍有下行水位时，允许做一次任务结束」；其余情况只能登记候选。
+// 明文待命心跳没有签名、没有 counter，mavp2p 也不解密：它只能证明「有人声称这台
+// PX4 回到了待命」。因此它的权限被压到两条：
+//   - 置位（epochPending）：允许网关记住「这台机此刻没有纪元」，并做一次路由侧清理
+//     （删映射、清配对的 PX4 通道、关会话门、插保护候选、立即扇出）。置位**不动水位**；
+//   - 续期：置位期间的同源待命只续期 + 走候选发布，不重复清理。
 //
-// 三条路径按顺序判定（03 §4.5）：
-//  1. 任务结束：mark.channel == srcCh ∧ 下行水位存在；
-//  2. 可疑：mark 存在 ∧ 异通道 ∧ now-mark.at < StandbyGuard ⇒ 整帧丢弃、零状态变更；
-//  3. 候选：其余情况 ⇒ 只登记/刷新候选并按节流发布，不碰映射/配对/水位/handshaked。
+// 三条路径按顺序判定：
+//  1. 可疑：mark 存在 ∧ 异源 ∧ now-mark.at < StandbyGuard ⇒ 整帧丢弃、零状态变更；
+//  2. 置位：未置位（或已过期）⇒ 置位 + 路由侧清理 + 立即扇出；
+//  3. 候选：已置位 ⇒ 只续期 + 登记/刷新候选并按节流发布。
+//
+// 水位不在这里清：清零发生在「根帧放行」（processEncrypted 的上行加密心跳分支）。
+// 早清会让旧纪元的帧多一段可复活的窗口，而根帧到达时清仍然来得及（§7.6）。
 func (m *Manager) processStandbyHeartbeat(srcCh *gomavlib.Channel, did uint32, fr frame.Frame) {
 	now := time.Now()
 	srcIP := channelSourceIP(srcCh)
-	nkUp := nonceKey{deviceID: did, dir: dirUplink}
-	nkDown := nonceKey{deviceID: did, dir: dirDownlink}
 
 	m.mu.Lock()
 	mark, hasMark := m.lastTrustedDownlink[did]
-	_, hadDown := m.lastNonce[nkDown]
 
-	// ---- 路径 1：任务结束（同最近可信通道 + 当前会话下行水位存在）----
-	// 第二个条件是「一次性」的来源：任务结束清了水位后，同通道的 1Hz 待命仍会继续来，
-	// 只按通道判会反复清掉 QGC 刚登记的新配对。
-	if hasMark && mark.channel == srcCh && hadDown {
-		// 必须先取快照再删除，否则删完配对后发布目标为空。
+	// ---- 路径 1：可疑（异源且仍在窗口内）----
+	// 整帧丢弃：不改路由状态、不续 lastSeen、不扇出、不入 Sink、不建候选。
+	if hasMark && !sameStandbySource(mark, srcCh, srcIP) && now.Sub(mark.at) < m.standbyGuard() {
+		m.mu.Unlock()
+		m.logDropThrottled(srcCh, "dropped standby heartbeat deviceID=%d from %s: "+
+			"recent trusted downlink from another source (guard %s)", did, srcCh, m.standbyGuard())
+		return
+	}
+
+	// ---- 路径 2：置位 ----
+	// 判据只有「过了身份守卫」这一条：不要求可信标记存在，也不要求任一方向水位存在。
+	// 纪元信号不能以「网关还记得上一次会话」为前提——标记与下行水位会被空闲回收扫走，
+	// 上行水位却因 QGC 心跳保活（11-22 形态）。
+	if !m.epochPendingActiveLocked(did, now) {
+		// 必须先取快照再删映射：删完 px4Map 不影响配对表，但快照口径仍以「本帧之前」为准。
 		targets := m.standbyFanoutTargets(did, now)
-		for k := range m.pairs {
+		m.epochPending[did] = epochPendingState{armedAt: now, lastStandbySeen: now}
+		delete(m.px4Map, did) // handshaked 随条目消失
+		// 配对**保留**，只把 PX4 通道置空：配对的存活由 QGC 的 80005 与 PX4 下行分别维持，
+		// 置位不是任务结束，删配对会连带切断 QGC 刚登记的路由（§4.3.1 的不变量同款处理）。
+		for k, e := range m.pairs {
 			if k.px4DeviceID == did {
-				delete(m.pairs, k)
+				e.px4Ch = nil
 			}
 		}
-		delete(m.lastNonce, nkUp)
-		delete(m.lastNonce, nkDown)
-		delete(m.px4Map, did) // handshaked 随条目消失
 		m.sessionGate[did] = gateState{endedAt: now}
 		// 保护候选是强制插入：不受准入间隔/全局速率/全局上限限制。
-		if !m.upsertStandbyCandidate(did, srcCh, mark.sourceIP, now, true) {
-			log.Printf("standby task end: protected candidate rejected deviceID=%d", did)
+		if !m.upsertStandbyCandidate(did, srcCh, srcIP, now, true) {
+			log.Printf("epoch pending: protected candidate rejected deviceID=%d", did)
 		}
-		// 任务结束立即发布，不受 2s 窗口与全局预算限制，但仍更新时间戳。
-		m.lastStandbyPublish[did] = now
+		// 置位必须立即发布：QGC 收不到「对端无纪元」就不会发起握手，整个机制不启动。
+		// 不受 2s 窗口与全局预算限制。但仍遵守「没有实际落点就不算发布会」：
+		// 目标为空且 Sink=nil 时这一帧什么也没发出去，不得推进窗口（03 §4.5.3）。
+		fanout := 0
+		for _, ch := range targets {
+			if ch != srcCh {
+				fanout++
+			}
+		}
+		if fanout > 0 || m.Sink != nil {
+			m.lastStandbyPublish[did] = now
+		}
 		m.mu.Unlock()
 
-		log.Printf("standby task end: deviceID=%d channel=%s fanout=%d", did, srcCh, len(targets))
+		log.Printf("epoch pending: deviceID=%d channel=%s fanout=%d", did, srcCh, len(targets))
 		for _, ch := range targets {
 			if ch != srcCh {
 				m.Node.WriteFrameTo(ch, fr) //nolint:errcheck
@@ -1135,16 +1231,13 @@ func (m *Manager) processStandbyHeartbeat(srcCh *gomavlib.Channel, did uint32, f
 		return
 	}
 
-	// ---- 路径 2：可疑（异通道且仍在窗口内）----
-	// 整帧丢弃：不改路由状态、不续 lastSeen、不扇出、不入 Sink、不建候选。
-	if hasMark && mark.channel != srcCh && now.Sub(mark.at) < m.standbyGuard() {
-		m.mu.Unlock()
-		m.logDropThrottled(srcCh, "dropped standby heartbeat deviceID=%d from %s: "+
-			"recent trusted downlink on another channel (guard %s)", did, srcCh, m.standbyGuard())
-		return
-	}
+	// ---- 路径 3：已置位 ⇒ 只续期 + 候选 ----
+	// 幂等：不得重复删配对/关会话门/立即扇出。续期让置位在 PX4 待命期（1 Hz 待命）
+	// 一直有效；没有额外动作，等待根帧或撤销条件。
+	st := m.epochPending[did]
+	st.lastStandbySeen = now
+	m.epochPending[did] = st
 
-	// ---- 路径 3：候选 ----
 	registered := m.upsertStandbyCandidate(did, srcCh, srcIP, now, false)
 	var targets []*gomavlib.Channel
 	publish := false
@@ -1222,13 +1315,22 @@ func (m *Manager) processEncrypted(srcCh *gomavlib.Channel, did uint32, fr frame
 		}
 	}
 	m.mu.Lock()
+	now := time.Now()
+
+	// 根帧（§7.6 步骤 2）：置位期间该 deviceID 的第一帧**上行加密心跳**。
+	// 形态判据必须是心跳：它把「能消费置位的发送方」缩到最小（非引入方的心跳被 QGC
+	// 的 isIntroducerFor 闸直接拒发）；QGC 的 GCS 加密心跳恒 37 B、PX4 的含 EXT 恒
+	// 121 B，这里只要求 block ≥ 28（不得写死 121）。
+	isEpochRoot := d == dirUplink && msgID == msgIDHeartbeat &&
+		plen >= encryptedPayloadMinLen && m.epochPendingActiveLocked(did, now)
 
 	// 防重放判定（读，不写）：同方向同 deviceID 的 counter 不递增则丢弃。
 	// 方向来自入口端点 ⇒ 水位键也用方向，与 counter 的数值/奇偶无关。
+	// 根帧豁免比较：新纪元的随机 X 可能低于旧水位，这正是置位要解决的问题。
 	var nk *nonceKey
 	if counter != 0 {
 		k := nonceKey{deviceID: did, dir: d}
-		if last, ok := m.lastNonce[k]; ok && counter <= last.counter {
+		if last, ok := m.lastNonce[k]; ok && counter <= last.counter && !isEpochRoot {
 			m.mu.Unlock()
 			log.Printf("dropped replayed frame deviceID=%d %s counter=%d from %s", did, d, counter, srcCh)
 			return
@@ -1238,7 +1340,6 @@ func (m *Manager) processEncrypted(srcCh *gomavlib.Channel, did uint32, fr frame
 
 	// 方向：入口端点唯一决定，GCS 端点 = 上行，载具端点 = 下行。
 	if d == dirUplink {
-		now := time.Now()
 		// ---- 上行（QGC → PX4）：帧头 deviceID = 目标 PX4 的 D（§3.2.3）----
 		// 登记是**授权/订阅**闸，不是方向判据：没发过 80005 的地面站通道不得注入上行。
 		// 同一张查表顺带刷新在线身份（§3.2.3 保活约束），使「上行→未知 PX4」路径也
@@ -1283,10 +1384,20 @@ func (m *Manager) processEncrypted(srcCh *gomavlib.Channel, did uint32, fr frame
 		// 歧义期（有候选）不拦——QGC 心跳正是触发真机回包自证的那一帧。
 		// 位置约束：必须在配对刷新之后（心跳是配对保活源），且在写水位之前
 		// （被拦帧不推进防重放水位）。
-		if msgID == msgIDHeartbeat && plen >= encryptedPayloadMinLen &&
+		if !isEpochRoot && msgID == msgIDHeartbeat && plen >= encryptedPayloadMinLen &&
 			hasPX4 && px4.handshaked && len(m.standbyCandidates[did]) == 0 {
 			m.mu.Unlock()
 			return
+		}
+		// 根帧放行（§7.6 步骤 2）：消费置位 → 清双向水位 → 写本帧 counter。
+		// 顺序不可颠倒：先写 counter 再清水位会把刚写的抹掉；只清不写则这一帧没有
+		// 建立新起点。消费放在这里（写点）而不是入口：上面任何一道早退（未登记、
+		// 无目标、被拦截）都必须让置位保持有效，等下一帧心跳重试。
+		if isEpochRoot {
+			delete(m.epochPending, did)
+			delete(m.lastNonce, nonceKey{deviceID: did, dir: dirUplink})
+			delete(m.lastNonce, nonceKey{deviceID: did, dir: dirDownlink})
+			log.Printf("epoch root released: deviceID=%d counter=%d from %s", did, counter, srcCh)
 		}
 		if nk != nil {
 			m.lastNonce[*nk] = nonceEntry{counter: counter, lastSeen: now}
@@ -1309,7 +1420,6 @@ func (m *Manager) processEncrypted(srcCh *gomavlib.Channel, did uint32, fr frame
 	// ---- 下行（PX4 → QGC）：帧头 deviceID = 发送方自身 ----
 	// 走到这里一定来自载具端点（GCS 端点在上方 dirUplink 分支已 return），
 	// 所以「未登记的地面站上行」不可能落到这里改写 px4Map。
-	now := time.Now()
 	// 号段闸（纵深防御）：ProcessFrame 已在入口拦过；这里再判一次，保证**直接调用**
 	// 本函数的路径（内部用例、将来新增的调用方）同样造不出 GCS 段的幻象 PX4。
 	if !m.validAircraftDeviceID(did) {
@@ -1318,6 +1428,14 @@ func (m *Manager) processEncrypted(srcCh *gomavlib.Channel, did uint32, fr frame
 			"dropped downlink for invalid deviceID=%d from %s: outside aircraft segment",
 			did, srcCh)
 		return
+	}
+
+	// 纪元置位撤销（§7.6 步骤 3）：见到该机任一加密下行 ⇒ 置位撤销，水位保持原样。
+	// ‼️ 必须在会话门之前：置位期间门是关的，放门后这帧会被丢掉，钩子永远不触发。
+	// 「只看置位之后收到的下行」由状态本身保证：置位之前这张表里没有该 deviceID。
+	if _, ok := m.epochPending[did]; ok {
+		delete(m.epochPending, did)
+		log.Printf("epoch pending cleared: deviceID=%d (encrypted downlink seen from %s)", did, srcCh)
 	}
 
 	// 会话门（03 §4.3.4 / §4.7 第 3 步）：任务结束后的下行必须先等 QGC 主动上行开启门；
@@ -1409,8 +1527,9 @@ func (m *Manager) fanoutTargets(did uint32, srcCh *gomavlib.Channel, now time.Ti
 }
 
 // ProcessChannelClose 处理 EventChannelClose：清理与该 channel 关联的全部状态。
-// 注意：此处不清 lastNonce——PX4 断线重连（NAT 重建）counter 连续，清掉会重开防重放
-// 窗口；PX4 整机重启会发回待命心跳，由 processStandbyHeartbeat 按 §2.5 清 lastNonce。
+// 注意：此处**不清** lastNonce——PX4 断线重连（NAT 重建）counter 连续，清掉会重开防重放
+// 窗口；PX4 整机重启后水位由**根帧**清（该机第一帧上行加密心跳，见 processEncrypted 的
+// isEpochRoot 分支）——待命心跳本身只置位、不动水位（§7.6）。
 // 长时间没有真实流量的水位另有 prune 的 StateIdleTimeout 闸（默认 10 分钟）负责回收，
 // 两条清路分工不同：这里按**通道**、那里按**空闲时长**。
 func (m *Manager) ProcessChannelClose(evt *gomavlib.EventChannelClose) {

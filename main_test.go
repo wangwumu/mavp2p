@@ -465,6 +465,7 @@ func TestProgramConfigRejectsBadKeyOrBareDuration(t *testing.T) {
 			// 与「漏了注入、静默用默认值」。默认值分别是 10m / 5m，所以这里写 30m / 2m。
 			name: "阴性对照：两种正确写法都必须能起来，且值真的接到 Manager 上",
 			yaml: "map_ttl: 30s\nmapTtl: 30s\nstate_idle_timeout: 30m\nstandby_guard: 2m\nudp_send_delay: 2µs\n" +
+				"epoch_pending_ttl: 45s\nepoch_pending_hold_candidates: false\n" +
 				"standby_fanout_interval: 3s\ncandidate_admit_interval: 4s\nglobal_fanout_rate: 17\n" +
 				"max_uplink_targets: 5\nverify_socket: /tmp/mavp2p-test-oracle.sock\n" +
 				"verify_timeout: 7ms\nverify_queue_per_device: 9\nverify_queue_global: 257\n",
@@ -493,6 +494,10 @@ func TestProgramConfigRejectsBadKeyOrBareDuration(t *testing.T) {
 					"配置文件里的 standby_guard 没接到 messageman.Manager ⇒ 防伪造窗口形同虚设")
 				require.Equal(t, 30*time.Second, p.messageMan.MapTTL,
 					"配置文件里的 map_ttl 没接到 messageman.Manager")
+				require.Equal(t, 45*time.Second, p.messageMan.EpochPendingTTL,
+					"配置文件里的 epoch_pending_ttl 没接到 messageman.Manager ⇒ 置位窗静默用默认值")
+				require.True(t, p.messageMan.EpochPendingReleaseCandidates,
+					"配置文件里的 epoch_pending_hold_candidates 没接到 messageman.Manager")
 				require.Equal(t, 2*time.Microsecond, p.node.WriteDelay,
 					"配置文件里的 udp_send_delay 没接到 gomavlib.Node")
 				// 03 §4.11 新增参数的接线断言：同样取非默认值。门限类参数漏注入时
@@ -810,9 +815,9 @@ func encryptedHeartbeat(counter uint64) []byte {
 	return p
 }
 
-// px4EncryptedHeartbeat 构造 PX4 加密心跳 payload：92B ≥ T=50。
+// px4EncryptedHeartbeat 构造 PX4 加密心跳 payload：121B ≥ T=50。
 func px4EncryptedHeartbeat(counter uint64) []byte {
-	p := make([]byte, 92)
+	p := make([]byte, 121)
 	binary.BigEndian.PutUint64(p[:8], counter)
 	return p
 }

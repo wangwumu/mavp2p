@@ -10,7 +10,7 @@
 > **⚠️ 定制 fork（云无人机管理系统 mav_gateway）**
 >
 > 本仓库是 `bluenviron/mavp2p` 的定制 fork，用作「云无人机管理系统」的 **mav_gateway**
->（实时数据面进程）。协议规范见 `~/abc_common/docs/61013.0/10_deviceID与payload加密公共规范.md` §3.2。
+>（实时数据面进程）。协议规范见 `~/abc_common/docs/61123.0/10_deviceID与payload加密公共规范.md` §3.2（核心文档只看最新版本目录）。
 >
 > 定制点：
 > - **有状态会话路由器**（`pkg/messageman`）：按帧头 deviceID 号段（GCS 段 / PX4 段）+
@@ -28,14 +28,25 @@
 >   QGC 的帧会被当成下行（详见 `CLAUDE.md` 的 "Dual entry endpoints (deployment)"）。
 > - **80005 QGC 登记/保活心跳**：明文解析（payload = 关联 PX4 deviceID 集合），仅 mavp2p 消费、
 >   不转发给 PX4。
-> - **明文待命心跳**（msgID=0, PX4 段, payload<28）：登记 PX4 映射，扇出给在线 QGC。
+> - **明文待命心跳**（msgID=0, PX4 段, payload<28）：通过来源身份守卫后**置位纪元**
+>   （`epochPending`，协议 §7.6）——删该机已验签映射、**保留配对**只把 PX4 通道置空、
+>   关会话门、强制插保护候选、立即扇出给该机的配对 QGC。置位**不动水位**；重复待命只续期
+>   （幂等），不会反复清配对。
+> - **根帧放行**：置位期间该机的第一帧**上行加密心跳**（GCS 端点、msgID=0、block≥28）是
+>   根帧——**消费置位 → 跳判重放 → 清双向水位 → 正常路由 → 写本帧 counter**。见到该机任一
+>   加密下行或置位超过 `--epoch-pending-ttl` ⇒ 撤销，**水位原样**。全部是网关内部状态，
+>   线上协议零改动（PX4/QGC 都不需要知道）。为什么限定为心跳：它把「能消费置位的发送方」
+>   缩到最小（非引入方的 QGC 心跳被 QGC 侧直接拒发）。
 > - **边缘防重放**：读明文 counter，按 deviceID × **入口方向**（上行/下行各一条水位）尽力判重；
 >   counter 的奇偶不参与任何判定。
 > - **候选表与上行目标集**：待命心跳的扇出目标、加密上行要投给哪台 QGC，先按 `deviceID`
 >   记入候选表（每设备/全局容量、准入速率、发布窗口均可调），歧义期**多播**给目标集而不是
->   赌一条通道。这是为 NAT 重建 / 多 QGC 并存时的来源漂移准备的。
-> - **会话门 + 换通道晋升**：任务结束后该 deviceID 的门关闭，下一条开门帧必须重新验签才
->   建立新的会话通道；同通道已握手（handshaked）的帧免验签。
+>   赌一条通道。这是为 NAT 重建 / 多 QGC 并存时的来源漂移准备的。置位期间该机的候选豁免
+>   `--map-ttl` 清除（`--epoch-pending-hold-candidates`）——置位已删映射，根帧的上行目标
+>   完全依赖候选。
+> - **会话门 + 换通道晋升**：置位把该 deviceID 的门关上；第一条被实际转发的 QGC 上行
+>   （正常路径就是根帧）把它打开。门关期间下行一律丢弃；开门后新通道的帧仍须验签，
+>   同通道已握手（handshaked）的帧免验签。
 > - **FIFO → data_writer**：`--fifo-enable` 把下行帧经命名管道转 data_writer（消息白名单见
 >   `filter.yaml`；白名单须包含 msgID **0**，否则 data_writer 失去待命心跳这一活跃度来源）。
 >
@@ -165,7 +176,9 @@ Session-router parameters (protocol 附录 A.1, must match QGC/PX4 on all three 
 | `--max-qgc-linked-px-4` | `16` | **单帧** 80005 声明的台数上限，不是该 QGC 的关联总数（超过需分片，一轮 = `ceil(n/16)×10s`） |
 | `--map-ttl` | `60s` | 路由表存活 TTL（PX4 映射 / QGC 在线 / 配对） |
 | `--state-idle-timeout` | `10m` | 长期状态表空闲回收阈值：配对、防重放水位、`hbDiag`/`fanoutDiag`/`verifyDiag`/`dropDiag`；`regDiag` 例外，随 `qgcOnline` 成员关系回收 |
-| `--standby-guard` | `5m` | 待命心跳防伪造闸的时间窗。该机近期仍有加密下行（或下行水位新鲜）时，来自**其它通道**的明文待命心跳整帧丢弃；同通道（合法任务结束）不受影响。明文心跳无认证，无闸时一帧即可清配对/水位并改道上行。负值拒绝启动 |
+| `--epoch-pending-ttl` | `30s` | 纪元置位（协议 §7.6）的有效窗：收到明文待命心跳即置位、每条待命续期，到期（或见到该机加密下行）撤销且水位不动。取 30s ≈ 30 次 1 Hz 待命心跳的容错。负值拒绝启动 |
+| `--epoch-pending-hold-candidates` | `true` | 置位期间保留该 deviceID 的候选、不受 `--map-ttl` 清除。置位已删 `px4Map`，根帧的上行目标**完全**依赖候选；候选一没，根帧落在「无目标」早退，飞机再也建不了链。只管时间过期，通道关闭仍删候选 |
+| `--standby-guard` | `5m` | 待命心跳防伪造闸的时间窗。判据只看 `lastTrustedDownlink`（最近一次验签通过或免验签的可信下行，按 `--state-idle-timeout` 回收，**不随 `--map-ttl` 消失**），不读水位：该机在该窗口内仍有可信下行时，来自**其它来源**（源 IP 不同；任一侧 IP 未知时按通道身份）的明文待命心跳整帧丢弃；同源不受影响。明文心跳无认证，无闸时一帧即可置位（删映射、关会话门、改道上行）。负值拒绝启动 |
 | `--udp-send-delay` | `1µs` | 每个 UDP 数据报写出后在该通道写协程内等待的间隔，避免连续写包、给内核排空发送缓冲区留时间（`0`=关闭，负值拒绝启动）。只作用于 UDP（datagram 端点）：TCP 也会调用但立即返回（不生效）。`time.Sleep` 会向上取整：请求 1µs 在本机实测约 30–40µs。⚠️ 写在 YAML 里必须带单位：`udp_send_delay: 0s`，裸 `0` 会被当作无单位时长拒绝 |
 | `--verify-socket` | `/run/uavm/verify.sock` | 本地验签服务（**data_writer 进程内的 oracle**）的 Unix socket。建链期下行/换通道首帧必须验签；服务不可用 ⇒ 这些帧 fail-closed 丢弃（已建链同通道帧不受影响）。**先起 data_writer 再起 mavp2p**，不可为空 |
 | `--verify-timeout` | `5ms` | 单次验签请求超时，超时按失败处理（丢该帧） |
@@ -334,9 +347,14 @@ Flags:
       --state-idle-timeout=10m    长期状态表空闲回收阈值：配对与防重放水位在加密流量静默超过该时长后回收（80005
                                   周期登记不算流量）；hbDiag/fanoutDiag/verifyDiag 按最后写入时刻、
                                   dropDiag 按上次告警时刻回收，见 messageman.prune
-      --standby-guard=5m          待命心跳防伪造闸的时间窗：该机近期有加密下行时，来自其它通道的明文待命心跳整帧
-                                  丢弃。明文心跳无认证，无闸时一帧即可清配对/水位并改道上行；同通道（合法任务结束）
-                                  不受影响
+      --standby-guard=5m          待命心跳防伪造闸的时间窗：该机近期有加密下行时，来自其它来源（源 IP 不同；任一侧
+                                  IP 未知时按通道身份）的明文待命心跳整帧丢弃。明文心跳无认证，无闸时一帧即可清配对/
+                                  水位并改道上行；同源（源 IP 相同＝合法任务结束）不受影响
+      --epoch-pending-ttl=30s      纪元置位（epochPending）的有效窗：收到该机明文待命心跳即置位，每条待命续期；
+                                  到期撤销、水位不动。根帧＝该 deviceID 的第一帧上行加密心跳（msgID=0、block≥28），
+                                  到达时消费置位并清双向水位。0=默认 30s，负值拒绝启动
+      --epoch-pending-hold-candidates
+                                  置位期间保留该 deviceID 的候选、不受 map_ttl 清除（根帧要靠候选做上行目标）；默认开
       --standby-fanout-interval=2s
                                   每设备候选发布的聚合窗口；窗口内多帧合并为一次扇出/Sink 发布，任务结束路径
                                   不受限
