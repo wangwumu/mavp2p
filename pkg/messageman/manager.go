@@ -69,6 +69,8 @@ const (
 	// 本地验签 Unix socket 与单请求超时。
 	DefaultVerifySocket  = "/run/uavm/verify.sock"
 	DefaultVerifyTimeout = 5 * time.Millisecond
+	// downlink diag 打印节流（窗口长度即统计口径，见 logDownlinkDiag）。
+	DefaultDownlinkDiagInterval = 10 * time.Second
 	// 验签队列：每设备 in-flight=1，另可排队 8；全局排队 256。
 	DefaultVerifyQueuePerDevice = 8
 	DefaultVerifyQueueGlobal    = 256
@@ -117,6 +119,9 @@ type Config struct {
 	VerifySocket string
 	// 单次验签超时（默认 DefaultVerifyTimeout）；超时 fail-closed。
 	VerifyTimeout time.Duration
+	// downlink diag 的打印节流（默认 DefaultDownlinkDiagInterval）。做成可配只为用例能在
+	// 毫秒级构造「一个窗口里有多帧」；线上保持 10s。
+	DownlinkDiagInterval time.Duration
 	// 每设备验签排队上限（默认 DefaultVerifyQueuePerDevice）；in-flight 恒为 1。
 	VerifyQueuePerDevice int
 	// 全局验签排队上限（默认 DefaultVerifyQueueGlobal）。
@@ -260,6 +265,18 @@ type regDiagEntry struct {
 
 const kRegDiagLogInterval = 5 * time.Second
 
+// dlWindowStat 是 downlink diag 的窗口计数（自上次打印起）。
+//
+// 回答的是「这一跳有没有在丢」：mavp2p 在 PX4→云方向只看得见自己**收到**了什么，
+// 如果窗口里 frames 与 hb 都是 0（而 diag 行本身没停），说明上一跳已断；如果 frames
+// 正常但 QGC 侧没收到，说明断在「云→QGC」这一跳或 QGC 内部——这是二选一的关键判据。
+// 只能说明加密帧：明文待命心跳走 processStandbyHeartbeat，不经过 acceptDownlinkLocked。
+type dlWindowStat struct {
+	since      time.Time
+	frames     uint64
+	heartbeats uint64
+}
+
 // shouldLogRegDiag 决定本次 80005 诊断是否落日志，并在**决定落日志时**推进状态。
 //
 // 签名变了但距上次日志不足 kRegDiagLogInterval 时，本次返回 false 且**不更新 sig**：
@@ -325,7 +342,16 @@ type Manager struct {
 	regDiag    map[*gomavlib.Channel]regDiagEntry // QGC 通道 → 上次**落日志**的签名 + 上次打印时刻
 	hbDiag     map[uint32]time.Time               // deviceID → 上次待命心跳扇出日志时间（5s 节流）
 	fanoutDiag map[uint32]time.Time               // deviceID → 上次下行扇出日志时间（10s 节流）
-	verifyDiag map[verifyDiagKey]time.Time        // deviceID+状态 → 上次验签失败日志时间（10s 节流）
+	// dlWin 是 downlink diag 的**窗口计数**：上一个窗口内该机被接纳的下行帧数与其中
+	// 的加密心跳数。没有它，diag 只能证明「有帧」——无法区分「10s 收到 150 帧、10 条心跳」
+	// 与「10s 只收到 1 帧」（后者说明 PX4→云这一跳已经在丢）。键与 fanoutDiag 同步回收，
+	// 打印后清零（见 logDownlinkDiag）。
+	dlWin map[uint32]*dlWindowStat
+	// dlDropSeen 记录各扇出通道 DroppedFrames() 的上次观测值，diag 里打窗口增量。
+	// gomavlib 的「写队列满」只计数 + 5s 节流告警一次，突发结束后不再打印
+	// ⇒ 事后从 journal 里看不出丢了多少，必须由这里按窗口取增量。生命周期跟 qgcOnline。
+	dlDropSeen map[*gomavlib.Channel]uint64
+	verifyDiag map[verifyDiagKey]time.Time // deviceID+状态 → 上次验签失败日志时间（10s 节流）
 	// dropDiag 入口闸告警节流：通道 → 上次打印时刻 + 原因（即格式串）。
 	// 主清理路径是通道关闭；关闭事件可能漏（见 prune 的 pairs 兜底注释），故 prune 另按
 	// StateIdleTimeout 兜底回收。
@@ -403,6 +429,14 @@ func (m *Manager) maxQGCLinkedPX4() int {
 }
 
 // mapTTL 返回状态表 TTL（0=默认）。
+// downlinkDiagInterval 返回 downlink diag 打印节流（0=默认）。
+func (m *Manager) downlinkDiagInterval() time.Duration {
+	if m.DownlinkDiagInterval != 0 {
+		return m.DownlinkDiagInterval
+	}
+	return DefaultDownlinkDiagInterval
+}
+
 func (m *Manager) mapTTL() time.Duration {
 	if m.MapTTL != 0 {
 		return m.MapTTL
@@ -823,6 +857,18 @@ func (m *Manager) prune() {
 		if now.Sub(t) >= idle {
 			delete(m.fanoutDiag, did)
 			nFanout++
+		}
+	}
+	// 窗口计数跟 fanoutDiag 同步回收（同一个 diag 打印点写它们；该机没有帧了就没有窗口）。
+	for did := range m.dlWin {
+		if _, ok := m.fanoutDiag[did]; !ok {
+			delete(m.dlWin, did)
+		}
+	}
+	// 写队列丢帧的快照跟 qgcOnline（与 regDiag 同口径）：通道下线后它的累计值不再变化。
+	for ch := range m.dlDropSeen {
+		if _, ok := m.qgcOnline[ch]; !ok {
+			delete(m.dlDropSeen, ch)
 		}
 	}
 	for k, t := range m.verifyDiag {

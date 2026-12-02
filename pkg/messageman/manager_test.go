@@ -1,12 +1,15 @@
 package messageman_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
+	"log"
 	"net"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,6 +56,14 @@ func newServer(t *testing.T) (*gomavlib.Node, *messageman.Manager, string, strin
 // 多载具端点用来钉「每个载具端点都映射成同一个 roleVehicle，deviceID 决定投给谁」。
 func newServerN(t *testing.T, numVehicles int) (*gomavlib.Node, *messageman.Manager, []string, string, func()) {
 	t.Helper()
+	return newServerNConfig(t, numVehicles, nil)
+}
+
+// newServerNConfig 是 newServerN 的可配版：mutate 在 Manager 启动**之前**改 Config，
+// 避免用例在 Manager 跑起来之后写 Config 字段（那些字段在 m.mu 下被读）。
+func newServerNConfig(t *testing.T, numVehicles int, mutate func(*messageman.Config)) (
+	*gomavlib.Node, *messageman.Manager, []string, string, func()) {
+	t.Helper()
 
 	require.GreaterOrEqual(t, numVehicles, 1)
 
@@ -81,18 +92,22 @@ func newServerN(t *testing.T, numVehicles int) (*gomavlib.Node, *messageman.Mana
 	// P5 起建链期下行必须过验签。本包的路由用例只关心路由，不关心密码学 ⇒ 一律放行。
 	verifyPath, stopOracle := newFakeOracle(t)
 
+	cfg := messageman.Config{
+		GCSDeviceIDMax: gcsDeviceIDMax,
+		// 端点对象与 Node.Endpoints 里的是**同一批指针**（roleOf 用指针比较认来源）。
+		GCSEndpoint:      gcsEP,
+		VehicleEndpoints: vehicleEPs,
+		VerifySocket:     verifyPath,
+		VerifyTimeout:    time.Second,
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
 	m := &messageman.Manager{
-		Ctx: ctx,
-		Wg:  &wg,
-		Config: messageman.Config{
-			GCSDeviceIDMax: gcsDeviceIDMax,
-			// 端点对象与 Node.Endpoints 里的是**同一批指针**（roleOf 用指针比较认来源）。
-			GCSEndpoint:      gcsEP,
-			VehicleEndpoints: vehicleEPs,
-			VerifySocket:     verifyPath,
-			VerifyTimeout:    time.Second,
-		},
-		Node: node,
+		Ctx:    ctx,
+		Wg:     &wg,
+		Config: cfg,
+		Node:   node,
 	}
 	err = m.Initialize()
 	require.NoError(t, err)
@@ -1147,4 +1162,79 @@ func TestMultipleVehicleEndpointsRouteByDeviceID(t *testing.T) {
 	ef = expectFrame(t, qgc, 1*time.Second)
 	require.Equal(t, uint32(33), ef.Frame.GetMessage().GetID())
 	require.Equal(t, uint64(2), frameCounter(t, ef))
+}
+
+// syncBuffer 是加锁的 bytes.Buffer：日志由 Manager 的 goroutine 写、用例在读，裸 Buffer 是数据竞争。
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestDownlinkDiagWindowCounters 覆盖 2026-11-24 加入的 downlink diag 窗口字段
+// （win/frames/hb 与 detail 里的 winDrop/dropped）。
+//
+// 这几个量是「QGC 收不到」类问题的二分定界依据：frames 正常而 QGC 侧断 ⇒ 断在云→QGC；
+// frames 也归零 ⇒ 断在 PX4→云。所以钉两件事：①两类帧分别计数；②计数在打印时清零
+// （窗口语义）——把「上一窗口的 3 帧 + 本帧」打成 4，正是清零时机的判别点。
+func TestDownlinkDiagWindowCounters(t *testing.T) {
+	var logs syncBuffer
+	oldOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(oldOutput) })
+
+	const diagInterval = 200 * time.Millisecond
+	node, m, vehiclePorts, gcsPort, stop := newServerNConfig(t, 1,
+		func(c *messageman.Config) { c.DownlinkDiagInterval = diagInterval })
+	defer stop()
+
+	qgc := connectQGC(t, node, gcsPort)
+	px4 := connectPX4(t, node, vehiclePorts[0])
+	pInc, pCom, pSys, pComp := didBytes(px4DeviceID)
+
+	// 建链：QGC 登记 → PX4 待命心跳（扇出并**关闭会话门**）→ 根帧（消费置位、开会话门、建配对）。
+	// ‼️ 必须走 openEpoch：待命心跳把会话门关上，根帧到达之前 PX4 的任何加密下行都会被丢。
+	feed(m, qgc.ch, makeFrame(0, 0, 0x27, 0x10, 80005, registrationPayload(px4DeviceID)))
+	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, standbyHeartbeatPayload()))
+	expectFrame(t, qgc, 1*time.Second) // 待命心跳扇出，消费
+	openEpoch(t, m, qgc, px4, px4DeviceID, 1)
+
+	// 第 1 帧下行：第一帧必打（无上次打印时刻），窗口里只有它自己。
+	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(2)))
+	expectFrame(t, qgc, 1*time.Second)
+
+	// 再喂 2 帧普通帧 + 1 帧加密心跳：节流期内不打印，全部累积进同一窗口。
+	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(4)))
+	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(6)))
+	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 0, px4EncryptedHeartbeatPayload(8)))
+	for range 3 {
+		expectFrame(t, qgc, 1*time.Second)
+	}
+
+	// 等过节流窗口后的一帧触发打印：窗口内容 = 之前累积的 3 帧 + 本帧。
+	time.Sleep(3 * diagInterval)
+	feed(m, px4.ch, makeFrame(pInc, pCom, pSys, pComp, 33, encryptedPayload(10)))
+	expectFrame(t, qgc, 1*time.Second)
+
+	lastDiag := ""
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "downlink diag:") {
+			lastDiag = line
+		}
+	}
+	require.NotEmpty(t, lastDiag, "必须打印 downlink diag")
+	require.Contains(t, lastDiag, "frames=4", "窗口内 4 帧（3 帧累积 + 本帧）")
+	require.Contains(t, lastDiag, "hb=1", "窗口内 1 条加密心跳")
+	require.Contains(t, lastDiag, "winDrop=0", "写队列未满时不允许报丢帧")
 }

@@ -409,6 +409,22 @@ func (m *Manager) acceptDownlinkLocked(did uint32, srcCh *gomavlib.Channel, coun
 	}
 	// 第 11 步：扇出目标（空扇出不是丢弃）。
 	qgcs := m.fanoutTargets(did, srcCh, now)
+	// 窗口计数（downlink diag）：本函数是每一条被接纳的下行帧的唯一汇合点，
+	// 在这里计数才能保证「明细里 frames=0」等价于「这一窗口一条都没收到」。
+	if m.dlWin == nil {
+		m.dlWin = make(map[uint32]*dlWindowStat)
+	}
+	dw := m.dlWin[did]
+	if dw == nil {
+		dw = &dlWindowStat{since: now}
+		m.dlWin[did] = dw
+	}
+	dw.frames++
+	if msgID == msgIDHeartbeat {
+		// 到这里 msgID=0 只可能是**加密**心跳：明文待命心跳（9B）走 processStandbyHeartbeat，
+		// 从不到达本函数。
+		dw.heartbeats++
+	}
 	m.logDownlinkDiag(did, srcCh, qgcs, now)
 	// 第 12 步：写下行水位。D12：只刷新本方向，不续期上行。
 	m.lastNonce[nonceKey{deviceID: did, dir: dirDownlink}] = nonceEntry{counter: counter, lastSeen: now}
@@ -420,30 +436,55 @@ func (m *Manager) acceptDownlinkLocked(did uint32, srcCh *gomavlib.Channel, coun
 // 10s 节流，把该 deviceID 名下每个配对的扇出判据拆开打，区分「配对不存在」
 // 「px4Ch 不匹配」「qgcSeen 过期」三种被排除的原因。空扇出本身不是丢弃：
 // 水位照写、Sink 照喂，否则 QGC 全部签出后 data_writer 会断流。
+//
+// 2026-11-24 起额外带三个量，用于把「QGC 收不到」二分定界到某一跳：
+//   - win/frames/hb：上一个窗口里**云端实际收到**的下行帧数与其中加密心跳数
+//     （frames 正常而 QGC 侧断 ⇒ 断在「云→QGC」；frames 也归零 ⇒ 断在「PX4→云」）；
+//   - detail 里的 winDrop/dropped：该 QGC 通道写队列满导致的丢弃（窗口增量/累计）。
+//     这是发侧唯一可计数的丢法（Node.WriteFrameTo 只回报编码错误，UDP 写失败不回到调用方；
+//     errorman 收到的也只是入站 EventParseError）。
 func (m *Manager) logDownlinkDiag(did uint32, srcCh *gomavlib.Channel, qgcs []*gomavlib.Channel, now time.Time) {
 	if m.fanoutDiag == nil {
 		m.fanoutDiag = make(map[uint32]time.Time)
 	}
-	if last, ok := m.fanoutDiag[did]; !ok || now.Sub(last) >= 10*time.Second {
+	if last, ok := m.fanoutDiag[did]; !ok || now.Sub(last) >= m.downlinkDiagInterval() {
 		m.fanoutDiag[did] = now
-		type pairDiag struct {
-			qgc      string
-			px4Match bool
-			qgcAgeMs int64
-		}
-		ds := make([]pairDiag, 0, len(m.pairs))
+		// 每个配对一段自描述文本（不用含名结构体：%v 打出来是无键的值序列，
+		// 运维对着 `{tcp:... true 602 0 0}` 数位置，读错列比读不到更糟）。
+		ds := make([]string, 0, len(m.pairs))
 		for k, e := range m.pairs {
 			if k.px4DeviceID != did {
 				continue
 			}
-			ds = append(ds, pairDiag{
-				qgc:      fmt.Sprintf("%p", k.qgcCh),
-				px4Match: e.px4Ch == srcCh,
-				qgcAgeMs: now.Sub(e.qgcSeen).Milliseconds(),
-			})
+			// 写队列丢弃按窗口取增量：gomavlib 的「queue full」告警 5s 节流、
+			// 且突发结束后不再打印，事后从 journal 看不出丢了多少。
+			if m.dlDropSeen == nil {
+				m.dlDropSeen = make(map[*gomavlib.Channel]uint64)
+			}
+			total := k.qgcCh.DroppedFrames()
+			prev, seen := m.dlDropSeen[k.qgcCh]
+			m.dlDropSeen[k.qgcCh] = total
+			var winDrop uint64
+			if seen {
+				winDrop = total - prev
+			}
+			// 通道字符串自带对端地址（udp:…:QGC_IP:port）——NAT 重建后它是新通道，
+			// 旧地址还留在日志里正是要看的。
+			ds = append(ds, fmt.Sprintf("{qgc=%s px4Match=%t qgcAgeMs=%d winDrop=%d dropped=%d}",
+				k.qgcCh, e.px4Ch == srcCh, now.Sub(e.qgcSeen).Milliseconds(), winDrop, total))
 		}
-		log.Printf("downlink diag: deviceID=%d src=%p pairs=%d fanout=%d ttl=%s detail=%v",
-			did, srcCh, len(ds), len(qgcs), m.mapTTL(), ds)
+		// 窗口计数：frames/hb 是本窗口 cloud 实际收到的（含心跳），与 QGC 侧「收没收到」
+		// 对照即可二分定界（PX4→云 / 云→QGC）；打印后清零。
+		var winSec float64
+		var frames, hbs uint64
+		if dw := m.dlWin[did]; dw != nil {
+			winSec = now.Sub(dw.since).Seconds()
+			frames, hbs = dw.frames, dw.heartbeats
+			dw.since = now
+			dw.frames, dw.heartbeats = 0, 0
+		}
+		log.Printf("downlink diag: deviceID=%d src=%p pairs=%d fanout=%d ttl=%s win=%.1fs frames=%d hb=%d detail=%v",
+			did, srcCh, len(ds), len(qgcs), m.mapTTL(), winSec, frames, hbs, ds)
 	}
 	if len(qgcs) == 0 {
 		if m.emptyDownlinkLogged == nil {

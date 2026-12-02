@@ -26,3 +26,7 @@
 - 74      # VFR_HUD（空速/地速/爬升率；空速不在 EXT 内、未列入精简清单，是否精简未定，保留以便按需独立流）
 - 147     # BATTERY_STATUS（电池详情；电压/剩余已并入 EXT，精简后可能不出现）
 - 253     # STATUSTEXT（飞行状态文本，severity>=WARNING 生成通知）
+# mavlink_devices v1（61129.0/mavlink_devices/03）：设备状态通知/查询响应，PX4→GCS 下行。
+# 80011（DEVICE_QUERY_REQ）是 QGC 上行，不经 FIFO；data_writer 只读下行。
+- 80010   # DEVICE_NOTIFY（SUMMARY：29×3bit 位图 + manifest_version）
+- 80012   # DEVICE_QUERY_RESP（15B 头 + 定长记录，可分页）
